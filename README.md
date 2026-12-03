@@ -13,6 +13,7 @@ Plug the Neo in, choose **USB Data Copy** on its screen, run the command. It dow
 - `neo-sync --dry-run` previews; nothing is written.
 - Episodes stay on the card for 7 days, then are marked played on the server and removed (`--played-after-days N`, `0` = never).
 - Only files neo-sync created (tracked in `Podcasts/.patchcast-sync.json`) are ever deleted. Your other music is never touched. `DAP Sys` is never written.
+- Cover art: each MP3 gets a baseline JPEG cover (max 400 px) embedded, because the Neo only draws embedded art. Order: the episode's own embedded art, else the server's episode image, else the show art. `--no-art` turns it off. Uses macOS `sips` (built in) to shrink or convert big or progressive covers.
 - Other options: `--dest PATH`, `--max-episodes N` (default 20), `--include-new-days N`, `--per-show N`, `--no-eject`.
 
 One-way (server to card): the Neo cannot report what you played. Tests: `python3 test_neo_sync.py` (mock server, no network).
