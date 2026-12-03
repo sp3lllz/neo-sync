@@ -122,21 +122,44 @@ def rel_path(e):
 
 
 # ------------------------------------------------------------------ plan / sync
+def _neo_name(info, whole):
+    return ' '.join(str(d.get(k, '')) for d in (info, whole) for k in ('MediaName', 'DeviceModel', 'IORegistryEntryName'))
+
+
+def pick_card(vols):
+    """vols: [(path, volume_info, whole_disk_info)] from `diskutil info -plist`. Returns (card or None, notes)."""
+    cands, notes = [], []
+    for path, info, whole in vols:
+        size = max(info.get('TotalSize', 0) or 0, info.get('VolumeSize', 0) or 0)
+        if info.get('Internal') or info.get('VirtualOrPhysical') == 'Virtual': notes.append(f'{path}: skipped (internal/virtual)'); continue
+        if path.name == 'DAP Sys' or size < 1_000_000_000: notes.append(f'{path}: skipped (system volume / too small)'); continue
+        cands.append((path, 'neo' in _neo_name(info, whole).lower()))
+    neo = [p for p, n in cands if n]
+    if len(neo) == 1: return neo[0], notes
+    if len(neo) > 1: return None, notes + ['several Neo volumes: ' + ', '.join(map(str, neo))]
+    if len(cands) == 1: notes.append(f'{cands[0][0]}: only external volume, assuming it is the Neo card'); return cands[0][0], notes
+    return None, notes + [f'{p}: external but not recognised as the Neo' for p, _ in cands]
+
+
 def find_neo_card():
-    """macOS: the Neo shows two USB disks (DAP Sys + your card), both with media name 'Audio DSP Neo'."""
+    """macOS: the Neo shows two USB disks (DAP Sys + your card). Identify by the whole disk's media name ('Audio DSP Neo')."""
     import plistlib, subprocess
     if sys.platform != 'darwin': die('auto-detect is macOS only; pass --dest /path/to/card')
-    found = []
+    def info(x):
+        try: return plistlib.loads(subprocess.run(['diskutil', 'info', '-plist', str(x)], capture_output=True, check=True).stdout)
+        except Exception: return {}
+    vols = []
     for v in sorted(Path('/Volumes').iterdir()):
-        try:
-            info = plistlib.loads(subprocess.run(['diskutil', 'info', '-plist', str(v)], capture_output=True, check=True).stdout)
-        except Exception: continue
-        if 'Neo' not in str(info.get('MediaName', '')) or info.get('Internal'): continue
-        if v.name == 'DAP Sys' or info.get('TotalSize', 0) < 1_000_000_000: continue   # system volume
-        found.append(v)
-    if not found: die('Neo card not found. Plug the Neo in with the card inserted and choose USB Data Copy, then try again.')
-    if len(found) > 1: die('more than one card found: ' + ', '.join(map(str, found)) + ' (pass --dest)')
-    print(f'Neo card: {found[0]}'); return found[0]
+        i = info(v)
+        if not i: continue
+        w = info('/dev/' + i['ParentWholeDisk']) if i.get('ParentWholeDisk') else {}
+        vols.append((v, i, w))
+    card, notes = pick_card(vols)
+    if not card:
+        for n in notes: print('  ', n)
+        die('Neo card not found. Plug the Neo in with the card inserted and choose USB Data Copy, then try again (or use --dest "/Volumes/NAME").')
+    for n in notes: print('  ', n)
+    print(f'Neo card: {card}'); return card
 
 
 def dest_root(a):
