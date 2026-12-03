@@ -121,6 +121,126 @@ def rel_path(e):
     return f"{show}/{date} {clean(e['title'], 70)}{e['_ext']}"
 
 
+# ------------------------------------------------------------------ cover art (MP3 / ID3v2.3 + 2.4)
+# The Neo draws the embedded APIC picture. Everything the CE analysis tested was a baseline JPEG, so we always hand it a
+# baseline JPEG of at most ART_PX pixels (podcast covers are often 3000x3000 or progressive).
+ART_PX = 400
+
+
+def jpeg_info(d):
+    """('baseline'|'progressive', w, h) for a JPEG, else None."""
+    if d[:2] != b'\xff\xd8': return None
+    i = 2
+    while i + 9 < len(d):
+        if d[i] != 0xFF: i += 1; continue
+        m = d[i + 1]
+        if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7 or m == 0xFF: i += 2 if m != 0xFF else 1; continue
+        n = int.from_bytes(d[i + 2:i + 4], 'big')
+        if m in (0xC0, 0xC1, 0xC2):
+            return ('progressive' if m == 0xC2 else 'baseline', int.from_bytes(d[i + 7:i + 9], 'big'), int.from_bytes(d[i + 5:i + 7], 'big'))
+        i += 2 + n
+    return None
+
+
+def to_baseline_jpeg(data):
+    """Baseline JPEG <= ART_PX from any image (uses macOS `sips`; JPEGs that already fit are kept untouched)."""
+    ji = jpeg_info(data)
+    if ji and ji[0] == 'baseline' and max(ji[1], ji[2]) <= ART_PX: return data
+    import subprocess, tempfile
+    if not shutil.which('sips'): return None
+    with tempfile.TemporaryDirectory() as t:
+        a, b = os.path.join(t, 'in'), os.path.join(t, 'out.jpg'); open(a, 'wb').write(data)
+        args = ['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '85']
+        if not ji or max(ji[1], ji[2]) > ART_PX: args += ['-Z', str(ART_PX)]
+        r = subprocess.run(args + [a, '--out', b], capture_output=True)
+        if r.returncode or not os.path.exists(b): return None
+        out = open(b, 'rb').read()
+    ji = jpeg_info(out)
+    return out if ji and ji[0] == 'baseline' and max(ji[1], ji[2]) <= ART_PX + 1 else None
+
+
+def _ss(b): return (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]
+def _ss_enc(n): return bytes([(n >> 21) & 127, (n >> 14) & 127, (n >> 7) & 127, n & 127])
+
+
+def id3_parse(head):
+    """head: file prefix. -> (version, frames[(id, flags, payload)], total_tag_bytes) or None if absent/unsupported."""
+    if head[:3] != b'ID3' or len(head) < 10: return None
+    ver, flags, size = head[3], head[5], _ss(head[6:10])
+    if ver not in (3, 4) or flags & 0x80 or flags & 0x40 or flags & 0x10: return None   # unsync / ext header / footer: leave alone
+    body = head[10:10 + size]
+    if len(body) < size: return None
+    frames, i = [], 0
+    while i + 10 <= len(body) and body[i] != 0:
+        fid = body[i:i + 4].decode('latin-1'); n = _ss(body[i + 4:i + 8]) if ver == 4 else int.from_bytes(body[i + 4:i + 8], 'big')
+        if i + 10 + n > len(body): return None
+        frames.append((fid, body[i + 8:i + 10], body[i + 10:i + 10 + n])); i += 10 + n
+    return ver, frames, 10 + size
+
+
+def id3_build(ver, frames, pad=256):
+    body = b''
+    for fid, fl, pl in frames:
+        body += fid.encode('latin-1') + (_ss_enc(len(pl)) if ver == 4 else len(pl).to_bytes(4, 'big')) + fl + pl
+    body += b'\0' * pad
+    return b'ID3' + bytes([ver, 0, 0]) + _ss_enc(len(body)) + body
+
+
+def _text(s):
+    try: return b'\0' + s.encode('latin-1')
+    except UnicodeEncodeError: return b'\x01\xff\xfe' + s.encode('utf-16-le')
+
+
+def apic_from_frame(pl):
+    """image bytes from an APIC payload (any text encoding)."""
+    enc = pl[0]; i = pl.index(b'\0', 1) + 1                       # mime
+    i += 1                                                         # picture type
+    if enc in (1, 2): 
+        while i + 1 < len(pl) and pl[i:i + 2] != b'\0\0': i += 2
+        i += 2
+    else: i = pl.index(b'\0', i) + 1
+    return pl[i:]
+
+
+def with_art(src_path, dst_path, e, fetch):
+    """Copy src -> dst with a baseline-JPEG cover embedded. Returns 'embedded' | 'server' | 'none' | 'skip:<why>'."""
+    with open(src_path, 'rb') as f: head = f.read(10)
+    if head[:3] == b'ID3':
+        size = _ss(head[6:10])
+        with open(src_path, 'rb') as f: head = f.read(10 + size)
+        parsed = id3_parse(head)
+        if not parsed: return 'skip:unsupported ID3 variant'
+        ver, frames, off = parsed
+    else:
+        ver, frames, off = 4, [], 0
+    img = None; how = 'none'
+    for fid, fl, pl in frames:
+        if fid == 'APIC':
+            try: img = to_baseline_jpeg(apic_from_frame(pl))
+            except Exception: img = None
+            if img: how = 'embedded'; break
+    if not img:
+        for u in (e.get('image'), e.get('podcastImage')):
+            if not u: continue
+            try: raw = fetch(u)
+            except Exception: continue
+            img = to_baseline_jpeg(raw)
+            if img: how = 'server'; break
+    _copy_plain(src_path, dst_path, off, ver, frames, img, e)
+    return how if img else 'none'
+
+
+def _copy_plain(src_path, dst_path, off, ver, frames, img, e):
+    keep = [(a, b, c) for a, b, c in frames if a != 'APIC']
+    have = {a for a, _, _ in keep}
+    for fid, val in (('TIT2', e.get('title')), ('TPE1', e.get('podcast')), ('TALB', e.get('podcast'))):
+        if val and fid not in have: keep.append((fid, b'\0\0', _text(val)))
+    if img: keep.append(('APIC', b'\0\0', b'\0image/jpeg\0\x03\0' + img))
+    tag = id3_build(ver, keep)
+    with open(src_path, 'rb') as fi, open(dst_path, 'wb') as fo:
+        fi.seek(off); fo.write(tag); shutil.copyfileobj(fi, fo, 1 << 20)
+
+
 # ------------------------------------------------------------------ plan / sync
 def _neo_name(info, whole):
     return ' '.join(str(d.get(k, '')) for d in (info, whole) for k in ('MediaName', 'DeviceModel', 'IORegistryEntryName'))
@@ -210,21 +330,49 @@ def show_plan(p, a):
         die('not enough free space on the card (keeping 100 MB spare)')
 
 
-def download(conf, e, dest_file):
+def fetch_art(conf):
+    def f(u):
+        req = urllib.request.Request(urllib.parse.urljoin(conf['server'].rstrip('/') + '/', u), headers={'authorization': 'Bearer ' + conf['token'], 'user-agent': UA})
+        with urllib.request.urlopen(req, timeout=30) as r: return r.read(15 * 1024 * 1024)
+    return f
+
+
+def download(conf, e, dest_file, art=True):
+    """Download to a local temp file, then write the final file onto the card (with cover art for MP3). -> (bytes, art_status)."""
+    import tempfile
     dest_file.parent.mkdir(parents=True, exist_ok=True)
     part = dest_file.with_name(dest_file.name + '.part')
     req = urllib.request.Request(urllib.parse.urljoin(conf['server'].rstrip('/') + '/', e['audioProxy']), headers={'authorization': 'Bearer ' + conf['token'], 'user-agent': UA})
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, 'wb') as f:
-        want = int(r.headers.get('content-length') or 0); got = 0
-        while True:
-            b = r.read(1 << 20)
-            if not b: break
-            f.write(b); got += len(b)
-    if want and got != want:
-        part.unlink(missing_ok=True); raise IOError(f'short download {got}/{want}')
-    if got < 10_000:
-        part.unlink(missing_ok=True); raise IOError('download suspiciously small')
-    os.replace(part, dest_file); return got
+    fd, tmp = tempfile.mkstemp(suffix=e['_ext']); os.close(fd)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, 'wb') as f:
+            want = int(r.headers.get('content-length') or 0); got = 0
+            while True:
+                b = r.read(1 << 20)
+                if not b: break
+                f.write(b); got += len(b)
+        if want and got != want: raise IOError(f'short download {got}/{want}')
+        if got < 10_000: raise IOError('download suspiciously small')
+        status = 'n/a'
+        if art and e['_ext'] == '.mp3':
+            try: status = with_art(tmp, part, e, fetch_art(conf))
+            except Exception as ex: status = f'skip:{ex}'
+            if status.startswith('skip') or not part.exists(): shutil.copyfile(tmp, part)
+        else: shutil.copyfile(tmp, part)
+        os.replace(part, dest_file); return os.path.getsize(dest_file), status
+    finally:
+        os.unlink(tmp) if os.path.exists(tmp) else None
+        part.unlink(missing_ok=True)
+
+
+def repair_art(conf, e, f):
+    """Add/normalise the cover on a file already on the card (rewrites it once)."""
+    part = f.with_name(f.name + '.part')
+    try:
+        status = with_art(str(f), str(part), e, fetch_art(conf))
+        if status.startswith('skip') or not part.exists(): return status
+        os.replace(part, f); return status
+    finally: part.unlink(missing_ok=True)
 
 
 def cmd_sync(a, apply):
@@ -235,10 +383,18 @@ def cmd_sync(a, apply):
     failed = 0
     for eid, e, rp in p['download']:
         print(f'downloading {rp} ...', flush=True)
-        try: n = download(conf, e, root / rp)
+        try: n, art = download(conf, e, root / rp, art=not a.no_art)
         except Exception as ex:
             failed += 1; print(f'  FAILED: {ex}'); continue
-        state['files'][eid] = {'path': rp, 'bytes': n, 'at': int(time.time()), 'guid': e.get('guid'), 'feedUrl': e.get('feedUrl')}
+        print(f'  cover: {art}')
+        state['files'][eid] = {'path': rp, 'bytes': n, 'at': int(time.time()), 'art': art, 'guid': e.get('guid'), 'feedUrl': e.get('feedUrl')}
+        (root / STATE_NAME).write_text(json.dumps(state, indent=1))
+    for eid, e, pth in p['keep']:                                   # files from before cover support: add the cover once
+        k = state['files'][eid]
+        if a.no_art or e['_ext'] != '.mp3' or 'art' in k: continue
+        print(f'adding cover to {pth} ...', flush=True)
+        try: k['art'] = repair_art(conf, e, root / pth); print(f"  cover: {k['art']}")
+        except Exception as ex: print(f'  cover failed: {ex}')
         (root / STATE_NAME).write_text(json.dumps(state, indent=1))
     if p['expire']:
         try:
@@ -277,7 +433,7 @@ def main():
     sp = ap.add_subparsers(dest='cmd', required=True)
     s = sp.add_parser('pair'); s.add_argument('--server', required=True); s.add_argument('--name')
     for n in ('plan', 'sync'):
-        s = sp.add_parser(n); s.add_argument('--dest', help='mounted music card; default: auto-detect the Neo card'); s.add_argument('--no-eject', action='store_true')
+        s = sp.add_parser(n); s.add_argument('--dest', help='mounted music card; default: auto-detect the Neo card'); s.add_argument('--no-eject', action='store_true'); s.add_argument('--no-art', action='store_true', help='do not embed cover art')
         s.add_argument('--max-episodes', type=int, default=20); s.add_argument('--include-new-days', type=int, default=0,
             help='also add unplayed episodes from the last N days (after Up Next)'); s.add_argument('--per-show', type=int, default=2)
         s.add_argument('--played-after-days', type=int, default=7, help='mark episodes played (and remove) after N days on the card; 0 = never')
